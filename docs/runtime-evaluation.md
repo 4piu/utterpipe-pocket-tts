@@ -129,6 +129,42 @@ candidate engine before the engine decision. Once the runtime is selected,
 choose only model artifacts whose architecture, tokenizer, voice state, license,
 integrity, and output have been verified with that exact runtime.
 
+### Candidate probe results
+
+`audio.cpp` was built at commit
+`a48cc34f326fdb482a1bcc2f7441b160f5900f7d` as a Pocket-only macOS arm64
+composite. The portable CPU executable was 4.45 MB stripped and linked only
+macOS system libraries. That footprint is attractive, but its Pocket session
+is offline-only: it returns one complete result and exposes neither partial
+audio nor cooperative cancellation. It also requires safetensors or its own
+GGUF package rather than the installed sherpa ONNX bundle. Keep it on the watch
+list; do not implement an UtterPipe adapter until its Pocket API can preserve
+incremental delivery and cancellation.
+
+`PocketTTS.cpp` was built at commit
+`e801e7d6c2692121a39e80ae525cb5265174a495`. Its macOS arm64 CLI was 1.43 MB;
+the arm64 slice of ONNX Runtime was 35.14 MB, for 36.57 MB before models and
+notices. Its internal callback is genuinely pipelined and returning `false`
+stops generation at a decoded-chunk boundary. The published FFI is not a safe
+provider boundary: it adds an unbounded queue, has no race-safe cancel call or
+structured terminal error, and combines abort, blocking join, and destruction.
+The stock macOS shared-library target and packaged rpaths are also broken.
+
+The current PocketTTS.cpp exporter and runtime remain tied to the old
+six-layer English architecture. They cannot load the installed sherpa bundle,
+official safetensors directly, or current multilingual/24-layer models. The
+upstream exporter also references a removed configuration file. A community
+export is not promoted merely because its filenames look suitable; its graph
+state layout, tokenizer, extra learned tensors, bundle contract, revision,
+hashes, license, and listening behavior all need exact verification.
+
+This branch therefore starts with
+[`experiments/pockettts-cpp`](../experiments/pockettts-cpp/README.md), a
+Mac-first direct-callback harness. It excludes the published FFI queue and
+records initialization, first audio, completion, RTF, frame count,
+callback-driven cancellation, peak RSS, and an optional listening file. It is
+an evaluation boundary, not a replacement backend.
+
 ## Artifact observations
 
 Public Hugging Face metadata at revision
