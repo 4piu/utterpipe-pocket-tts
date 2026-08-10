@@ -203,12 +203,21 @@ warm first audio to approximately 20 ms and the seeded short-run peak to
 approximately 500 MB. Cache identity must include model generation, precision,
 and reference content rather than only the source path and modification time.
 
-These numbers clear the Mac performance gate, but not the acoustic or provider
-integration gates. Listener comparison of the deterministic INT8 and mixed WAVs
-is required before choosing a profile. The source still needs bounded internal
-backpressure, per-request RNG state, explicit cache roots, error-safe C ABI,
-and an UtterPipe adapter before the provider-neutral benchmark can validate its
-wire behavior.
+These numbers clear the Mac performance gate, but both profiles fail the
+acoustic gate. Listener evaluation found serious artifacts and noise in both
+the deterministic INT8 and mixed outputs; neither is acceptable for an Agent
+Speak provider. PocketTTS.cpp therefore remains an evaluation-only candidate:
+do not promote an adapter, package it for the other platforms, or rank its
+latency ahead of a runtime that produces acceptable audio.
+
+Both rejected samples used the same synthetic timing reference, which was not
+intended for subjective quality evaluation. A single controlled rerun with a
+natural, language-matched reference may be used to distinguish reference-driven
+artifacts from an export/runtime defect. It does not overturn this result unless
+the new output independently passes the acoustic gate. Further engineering
+would also require bounded internal backpressure, per-request RNG state,
+explicit cache roots, an error-safe C ABI, and an UtterPipe adapter before the
+provider-neutral benchmark could validate wire behavior.
 
 ## Artifact observations
 
