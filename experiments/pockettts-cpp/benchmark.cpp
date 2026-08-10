@@ -30,6 +30,7 @@ struct Options {
     std::optional<std::filesystem::path> output;
     std::string text;
     std::string precision = "int8";
+    std::uint64_t seed = 42;
     int threads = 2;
     int warmups = 2;
     int iterations = 10;
@@ -63,6 +64,15 @@ int parse_nonnegative(const char* value, int maximum) {
     return static_cast<int>(parsed);
 }
 
+std::uint64_t parse_seed(const char* value) {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (!value[0] || !end || *end || parsed > std::numeric_limits<std::uint32_t>::max()) {
+        usage_error();
+    }
+    return static_cast<std::uint64_t>(parsed);
+}
+
 Options parse_options(int argc, char** argv) {
     Options options;
     std::optional<std::filesystem::path> text_file;
@@ -84,6 +94,7 @@ Options parse_options(int argc, char** argv) {
         }
         else if (argument == "--output") options.output = std::filesystem::path(next());
         else if (argument == "--precision") options.precision = next();
+        else if (argument == "--seed") options.seed = parse_seed(next());
         else if (argument == "--threads") options.threads = parse_positive(next(), 64);
         else if (argument == "--warmups") options.warmups = parse_nonnegative(next(), 100);
         else if (argument == "--iterations") options.iterations = parse_positive(next(), 100);
@@ -98,7 +109,13 @@ Options parse_options(int argc, char** argv) {
         );
     }
     if (options.models.empty() || options.voice.empty() || options.text.empty()) usage_error();
-    if (options.precision != "int8" && options.precision != "fp32") usage_error();
+    if (
+        options.precision != "int8" &&
+        options.precision != "mixed" &&
+        options.precision != "fp32"
+    ) {
+        usage_error();
+    }
     if (options.text.size() > MAX_TEXT_BYTES) usage_error();
     return options;
 }
@@ -116,6 +133,7 @@ Measurement synthesize(
     std::optional<Clock::time_point> first_audio;
     Measurement result;
     bool callback_failed = false;
+    pocket_tts::rng::seed(options.seed);
     engine.stream(options.text, options.voice.string(), [&](const float* samples, std::size_t count) {
         if (!samples || count == 0) return true;
         if (!first_audio) first_audio = Clock::now();
@@ -206,6 +224,7 @@ int main(int argc, char** argv) {
         const auto cancel_started = Clock::now();
         std::optional<Clock::time_point> cancel_first_audio;
         std::size_t cancel_frames = 0;
+        pocket_tts::rng::seed(options.seed);
         engine.stream(options.text, options.voice.string(), [&](const float*, std::size_t count) {
             if (count == 0) return true;
             if (!cancel_first_audio) cancel_first_audio = Clock::now();
@@ -228,7 +247,10 @@ int main(int argc, char** argv) {
         std::cout << "{\n"
                   << "  \"schema\":\"pockettts_cpp.evaluation/1\",\n"
                   << "  \"upstream_commit\":\"e801e7d6c2692121a39e80ae525cb5265174a495\",\n"
+                  << "  \"engine_source_sha256\":\"8c7cc2207d1147dcea1cc42a69a90bfa7830952f295194e7186d63dbcf0a6445\",\n"
+                  << "  \"patches\":[\"mixed_precision\"],\n"
                   << "  \"precision\":\"" << options.precision << "\",\n"
+                  << "  \"seed\":" << options.seed << ",\n"
                   << "  \"threads\":" << options.threads << ",\n"
                   << "  \"warmups\":" << options.warmups << ",\n"
                   << "  \"initialize_ms\":" << initialize_ms << ",\n"

@@ -165,6 +165,51 @@ records initialization, first audio, completion, RTF, frame count,
 callback-driven cancellation, peak RSS, and an optional listening file. It is
 an evaluation boundary, not a replacement backend.
 
+#### Mac synthesis gate
+
+The pinned English weights were exported locally after explicit CC-BY-4.0 and
+acceptable-use acknowledgement. The exporter produced all eight graphs. Every
+INT8 validation passed. FP32 validation was rejected because deterministic
+state/EOS comparisons exceeded upstream's tolerance by approximately
+0.001–0.002, although the separate FP32 flow and decoder checks passed. Do not
+publish or benchmark the all-FP32 profile from this export.
+
+Upstream clock-seeds one global RNG and exposes no request seed. Before the
+evaluation harness reset that RNG, identical text produced between 4.4 seconds
+and the 40-second generation ceiling. The harness now resets seed 42 before
+every attempt; both INT8 and mixed output are byte-identical across fresh
+processes. A production adapter needs a per-request, instance-safe seed.
+
+The mixed evaluation patch selects the validated INT8 transformer backbone and
+the separately validated FP32 flow network and Mimi decoder. It changes graph
+selection only. The same Apple M4, two threads, synthetic timing reference,
+60-code-point text, two warmups, and ten measured runs produced:
+
+| Runtime / precision | Initialize | First audio p50 / p95 | Completion p50 / p95 | RTF p50 / p95 | Native/sampled peak RSS | Installed model files | Runtime files |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PocketTTS.cpp INT8 | 192 ms | 20.0 / 22.7 ms | 350 / 356 ms | 0.0795 / 0.0810 | 501 MB | 197.57 MB | 36.57 MB |
+| PocketTTS.cpp mixed | 210 ms | 22.0 / 22.2 ms | 655 / 663 ms | 0.0921 / 0.0932 | 672 MB | 245.51 MB | 36.57 MB |
+| sherpa-onnx INT8 | 619 ms | 407 / 424 ms | 559 / 574 ms | 0.1369 / 0.1408 | at least 651 MB | 198.55 MB | 22.49 MB |
+
+The outputs differ acoustically and in duration: seeded PocketTTS.cpp INT8 was
+4.40 seconds, mixed was 7.12 seconds, and sherpa was 4.08 seconds. RTF is the
+fairer completion comparison. PocketTTS.cpp's after-first-audio callback
+returned in 1.2–1.5 ms, but a production C ABI must still expose a race-safe
+cancel request, bounded queues, and structured terminal status.
+
+With no voice cache, PocketTTS.cpp INT8 first audio was 270 ms, completion was
+592 ms, and native peak RSS was 655 MB. Its 1.75 MB embedding/KV cache reduced
+warm first audio to approximately 20 ms and the seeded short-run peak to
+approximately 500 MB. Cache identity must include model generation, precision,
+and reference content rather than only the source path and modification time.
+
+These numbers clear the Mac performance gate, but not the acoustic or provider
+integration gates. Listener comparison of the deterministic INT8 and mixed WAVs
+is required before choosing a profile. The source still needs bounded internal
+backpressure, per-request RNG state, explicit cache roots, error-safe C ABI,
+and an UtterPipe adapter before the provider-neutral benchmark can validate its
+wire behavior.
+
 ## Artifact observations
 
 Public Hugging Face metadata at revision

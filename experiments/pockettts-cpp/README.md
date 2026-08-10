@@ -15,8 +15,8 @@ audio samples. An optional WAV is retained only for an explicit listening test.
 
 - Repository: `https://github.com/VolgaGerm/PocketTTS.cpp`
 - Commit: `e801e7d6c2692121a39e80ae525cb5265174a495`
-- `pocket_tts.cpp` SHA-256:
-  `c9a844bd66c85d1a2831deb63b1ee61d0ab1c1a4810ce492378cb1c316fa289d`
+- patched `pocket_tts.cpp` SHA-256:
+  `8c7cc2207d1147dcea1cc42a69a90bfa7830952f295194e7186d63dbcf0a6445`
 - Source license: MIT
 - ONNX Runtime: 1.23.2, MIT
 - SentencePiece: 0.2.1, Apache-2.0
@@ -32,6 +32,8 @@ fetching dr_libs from its moving `master` branch.
 ```sh
 git clone https://github.com/VolgaGerm/PocketTTS.cpp pockettts-cpp-source
 git -C pockettts-cpp-source checkout e801e7d6c2692121a39e80ae525cb5265174a495
+python3 experiments/pockettts-cpp/patch_engine.py \
+  /absolute/path/to/pockettts-cpp-source/pocket_tts.cpp
 cmake -S pockettts-cpp-source -B pockettts-cpp-source/build \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build pockettts-cpp-source/build --target pocket-tts --parallel 6
@@ -76,12 +78,18 @@ The isolated export environment uses Python 3.12, the Kyutai commit's frozen
 lock (including PyTorch 2.10.0), ONNX 1.19.1, and ONNX Runtime 1.23.2. The
 exporter's own numerical validation must pass before the C++ harness is run.
 
+The narrow evaluation patch adds `mixed`: the transformer backbone remains
+INT8 while the flow network and Mimi decoder use their FP32 graphs. It changes
+only graph selection and CLI help. This is the preferred acoustic comparison
+because quantizing the codec decoder can create audible roughness.
+
 ```sh
 target/pockettts-cpp-evaluation/pockettts-cpp-evaluation \
   --models /absolute/path/to/models \
   --voice /absolute/path/to/reference.wav \
   --text-file /absolute/path/to/benchmark-text.txt \
   --threads 2 \
+  --seed 42 \
   --warmups 2 \
   --iterations 10 \
   --output /absolute/path/to/listening-check.wav
@@ -91,6 +99,11 @@ target/pockettts-cpp-evaluation/pockettts-cpp-evaluation \
 the process argument list must not contain the benchmark text. Synthesis is
 bounded to ten minutes of generated audio per iteration so a broken model
 cannot grow the harness indefinitely.
+
+The harness resets the upstream global RNG to `--seed` before every warmup,
+measurement, and cancellation attempt. This makes identical evaluation inputs
+repeatable. A production adapter must replace that global state with a safe
+per-request seed rather than relying on this single-threaded test hook.
 
 Model weights and converted ONNX artifacts are separate works under their own
 terms. Keep evaluation downloads outside the repository and record an immutable

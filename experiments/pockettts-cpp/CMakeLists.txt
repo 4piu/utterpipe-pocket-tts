@@ -12,7 +12,7 @@ if(NOT EXISTS "${POCKETTTS_CPP_SOURCE_DIR}/pocket_tts.cpp")
 endif()
 file(SHA256 "${POCKETTTS_CPP_SOURCE_DIR}/pocket_tts.cpp" POCKETTTS_CPP_SOURCE_SHA256)
 if(NOT POCKETTTS_CPP_SOURCE_SHA256 STREQUAL
-   "c9a844bd66c85d1a2831deb63b1ee61d0ab1c1a4810ce492378cb1c316fa289d")
+   "8c7cc2207d1147dcea1cc42a69a90bfa7830952f295194e7186d63dbcf0a6445")
     message(FATAL_ERROR "pocket_tts.cpp does not match the pinned evaluation source")
 endif()
 if(NOT EXISTS "${POCKETTTS_CPP_BUILD_DIR}/_deps/onnxruntime-src/include/onnxruntime_cxx_api.h")
