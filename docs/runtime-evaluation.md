@@ -180,9 +180,9 @@ and the 40-second generation ceiling. The harness now resets seed 42 before
 every attempt; both INT8 and mixed output are byte-identical across fresh
 processes. A production adapter needs a per-request, instance-safe seed.
 
-The mixed evaluation patch selects the validated INT8 transformer backbone and
-the separately validated FP32 flow network and Mimi decoder. It changes graph
-selection only. The same Apple M4, two threads, synthetic timing reference,
+The initial mixed evaluation patch selected the original per-tensor INT8
+transformer backbone and the separately validated FP32 flow network and Mimi
+decoder. The same Apple M4, two threads, synthetic timing reference,
 60-code-point text, two warmups, and ten measured runs produced:
 
 | Runtime / precision | Initialize | First audio p50 / p95 | Completion p50 / p95 | RTF p50 / p95 | Native/sampled peak RSS | Installed model files | Runtime files |
@@ -203,21 +203,72 @@ warm first audio to approximately 20 ms and the seeded short-run peak to
 approximately 500 MB. Cache identity must include model generation, precision,
 and reference content rather than only the source path and modification time.
 
-These numbers clear the Mac performance gate, but both profiles fail the
-acoustic gate. Listener evaluation found serious artifacts and noise in both
-the deterministic INT8 and mixed outputs; neither is acceptable for an Agent
-Speak provider. PocketTTS.cpp therefore remains an evaluation-only candidate:
-do not promote an adapter, package it for the other platforms, or rank its
-latency ahead of a runtime that produces acceptable audio.
+Those original per-tensor profiles failed the first acoustic gate with serious
+artifacts and noise. Because the shared synthetic timing reference was not
+suitable for subjective quality evaluation, the controlled rerun used the
+pinned, natural `voice-zero-caro-davy` recording from Kyutai's Voice-Zero
+collection. Official PyTorch FP32 and C++ FP32 were clear, while original C++
+INT8 and mixed consistently corrupted the word `runtime`. This isolated the
+defect to the INT8 autoregressive backbone rather than PocketTTS.cpp, the model,
+the reference, the flow network, or the Mimi decoder.
 
-Both rejected samples used the same synthetic timing reference, which was not
-intended for subjective quality evaluation. A single controlled rerun with a
-natural, language-matched reference may be used to distinguish reference-driven
-artifacts from an export/runtime defect. It does not overturn this result unless
-the new output independently passes the acoustic gate. Further engineering
-would also require bounded internal backpressure, per-request RNG state,
-explicit cache roots, an error-safe C ABI, and an UtterPipe adapter before the
-provider-neutral benchmark could validate wire behavior.
+Projection-level listening tests initially found that attention and every FFN
+`linear1` expansion were safe to quantize. The `linear2` tests failed for
+individual layers 0 and 3; layer pairs 1–2 and 4–5; both three-layer halves;
+all six together; and per-channel quantization. A selective experiment kept all
+six contractions FP32 and quantized the other 19 backbone projections. With the
+natural reference, seed 42, two threads, two warmups, and ten measurements, it
+gave:
+
+| Profile | First audio p50 | Completion p50 | Output | Backbone files | Listening result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| C++ FP32 | 45.7 ms | 533 ms | 4.48 s | 302 MB | clean controls; evaluation continues |
+| selective backbone + FP32 acoustics | 30.5 ms | 482 ms | 4.64 s | 151 MB | rejected by extended corpus |
+| selective backbone + INT8 acoustics | 28.6 ms | 406 ms | 4.64 s | 151 MB | rejected by extended corpus |
+| original per-tensor INT8 backbone + FP32 acoustics | 23.0 ms | 443 ms | 4.48 s | 76 MB | severe `runtime` artifact |
+| per-channel INT8 backbone + FP32 acoustics | 23.1 ms | 456 ms | 4.64 s | 76 MB | severe `runtime` artifact |
+
+The apparent selective-profile gain is not usable. It passed the original
+`runtime` sentence, short status, sibilant, and plosive checks, but inserted loud
+noise over words in the numbers/punctuation and longer-message cases. Restoring
+the flow network and Mimi decoder to FP32 did not remove the same artifacts;
+full C++ FP32 and official PyTorch INT8 controls were correct. The rejected
+corpus remains byte-identical across fresh processes, proving again that
+determinism is not an acoustic-quality check.
+
+The failure is specific to PocketTTS.cpp's custom ONNX INT8 path, not evidence
+that the model cannot be quantized. Kyutai's [supported configuration][kyutai-quant]
+quantizes the PyTorch FlowLM attention and FFN layers but keeps the flow-matching
+network and Mimi decoder FP32. Its [pinned evaluation script][kyutai-quant-eval]
+uses a paragraph across eight voices plus numbers, rare words, punctuation,
+short speech, SNR, PESQ, Whisper WER, and manual listening. PocketTTS.cpp's
+[broad ONNX MatMul quantization][cpp-exporter] is a separate community
+implementation and has no upstream compatibility guarantee.
+
+At the pinned Kyutai commit, both torchao and torch.ao quantized models failed
+custom-WAV voice-state initialization because the state code reads
+`in_proj.weight.device` after the quantized linear exposes `weight` as a
+function. The clean official INT8 acoustic control therefore computed the voice
+state in FP32 before applying the documented transformer quantization. It is a
+quality oracle, not evidence that this pinned official bootstrap path is usable.
+
+A provisional FP32-relative detector peak-normalizes the WAVs and measures loud-
+frame energy above 8 kHz. It flags exactly the two reported overlay failures and
+passes the four clean cases; FP32 compared with itself passes all six. The
+numbers case had a candidate/baseline excess ratio above 4,000 and the longer
+message above 90. Treat this only as a known-failure regression until it is
+calibrated across a substantially larger text, voice, and seed matrix and
+combined with ASR, perceptual metrics, and human review.
+
+PocketTTS.cpp FP32 is the only profile still under evaluation. Further
+engineering also requires broader FP32 acoustic testing, bounded internal
+backpressure, per-request RNG state, explicit cache roots, an error-safe C ABI,
+and an UtterPipe adapter before the provider-neutral benchmark can validate
+wire behavior.
+
+[kyutai-quant]: https://kyutai-labs.github.io/pocket-tts/quantization/
+[kyutai-quant-eval]: https://github.com/kyutai-labs/pocket-tts/blob/ef69ab86521d4bedcd1fda861d70d5c05e3a939a/scripts/evaluate_quantization.py
+[cpp-exporter]: https://github.com/VolgaGerm/PocketTTS.cpp/blob/e801e7d6c2692121a39e80ae525cb5265174a495/export_onnx.py
 
 ## Artifact observations
 

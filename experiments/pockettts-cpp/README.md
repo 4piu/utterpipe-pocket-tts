@@ -17,6 +17,8 @@ audio samples. An optional WAV is retained only for an explicit listening test.
 - Commit: `e801e7d6c2692121a39e80ae525cb5265174a495`
 - patched `pocket_tts.cpp` SHA-256:
   `8c7cc2207d1147dcea1cc42a69a90bfa7830952f295194e7186d63dbcf0a6445`
+- rejected selective-INT8 `export_onnx.py` fixture SHA-256:
+  `f34e4db09f0f4e676ecb96f08f535610b90819195aa209265a65ca3e698861ce`
 - Source license: MIT
 - ONNX Runtime: 1.23.2, MIT
 - SentencePiece: 0.2.1, Apache-2.0
@@ -78,10 +80,33 @@ The isolated export environment uses Python 3.12, the Kyutai commit's frozen
 lock (including PyTorch 2.10.0), ONNX 1.19.1, and ONNX Runtime 1.23.2. The
 exporter's own numerical validation must pass before the C++ harness is run.
 
-The narrow evaluation patch adds `mixed`: the transformer backbone remains
-INT8 while the flow network and Mimi decoder use their FP32 graphs. It changes
-only graph selection and CLI help. This is the preferred acoustic comparison
-because quantizing the codec decoder can create audible roughness.
+PocketTTS.cpp's generic ONNX dynamic INT8 is not acoustically acceptable. A
+natural-reference listening test first localized a severe word-level failure to
+the FFN `linear2` contraction family. A selective experiment kept all six
+contractions FP32 and quantized the other 19 backbone projections. It fixed the
+original sentence but failed two of five additional corpus cases with loud,
+high-frequency overlays. Restoring the flow network and Mimi decoder to FP32 did
+not remove those failures. Full C++ FP32 and Kyutai's official PyTorch INT8 were
+clean on the same sentences.
+
+The selective policy is rejected, not a release configuration. The
+`patch_rejected_selective_exporter.py` fixture reproduces its exact 19-node
+graph only so the acoustic detector retains a known-positive regression case;
+it verifies the six-layer layout and fails closed on changed node names or
+counts. Do not distribute the resulting model. PocketTTS.cpp FP32 is the only
+profile still under evaluation. Numerical validation remains necessary but is
+not an acoustic-quality gate.
+
+The engine patch adds `mixed` graph selection for diagnosis. `fp32` uses all
+FP32 graphs; `mixed` selects an `_int8` backbone with FP32 flow and decoder;
+`int8` selects all three `_int8` graphs. Neither quantized mode is promotable
+with the current exporter.
+
+This differs from Kyutai's [documented dynamic-INT8 configuration][kyutai-quant],
+which quantizes PyTorch FlowLM attention and FFN modules while retaining the
+flow-matching network and Mimi decoder in FP32. Its [pinned evaluation
+script][kyutai-quant-eval] is also the minimum reference for expanding this
+experiment's release corpus; numerical ONNX agreement alone is insufficient.
 
 ```sh
 target/pockettts-cpp-evaluation/pockettts-cpp-evaluation \
@@ -104,6 +129,46 @@ The harness resets the upstream global RNG to `--seed` before every warmup,
 measurement, and cancellation attempt. This makes identical evaluation inputs
 repeatable. A production adapter must replace that global state with a safe
 per-request seed rather than relying on this single-threaded test hook.
+
+Run the fixed regression corpus after every exporter, model, runtime, or
+quantization change:
+
+```sh
+python3 experiments/pockettts-cpp/acoustic_regression.py \
+  --benchmark target/pockettts-cpp-evaluation/pockettts-cpp-evaluation \
+  --models /absolute/path/to/models \
+  --voice /absolute/path/to/reference.wav \
+  --output-dir target/pockettts-cpp-acoustic-regression \
+  --precision int8 --seed 42 --threads 2
+```
+
+The runner covers the known `runtime` regression plus short status speech,
+sibilants, plosives, numbers and punctuation, and a longer message. It requires
+each WAV to be byte-identical across two fresh processes and retains a manifest
+with hashes and timing reports. A human must still listen to every WAV; the
+manifest deliberately records acoustic review as pending because determinism
+and tensor tolerances cannot establish intelligibility.
+
+Compare a candidate corpus with a separately generated FP32 corpus using the
+pinned export environment, which already contains NumPy and SciPy:
+
+```sh
+python experiments/pockettts-cpp/acoustic_compare.py \
+  --candidate-manifest target/candidate/manifest.json \
+  --baseline-manifest target/fp32/manifest.json \
+  --output target/acoustic-comparison.json
+```
+
+The provisional detector peak-normalizes each WAV and checks for excess loud-
+frame energy above 8 kHz relative to FP32. It identifies the two human-reported
+overlay failures and passes the four clean cases; FP32 compared with itself also
+passes. This threshold is a positive-control regression, not yet a general
+speech-quality classifier. Calibrate it across more voices, seeds, and text,
+then combine it with ASR WER/CER, SNR, a perceptual metric, and stratified human
+review before release.
+
+[kyutai-quant]: https://kyutai-labs.github.io/pocket-tts/quantization/
+[kyutai-quant-eval]: https://github.com/kyutai-labs/pocket-tts/blob/ef69ab86521d4bedcd1fda861d70d5c05e3a939a/scripts/evaluate_quantization.py
 
 Model weights and converted ONNX artifacts are separate works under their own
 terms. Keep evaluation downloads outside the repository and record an immutable
