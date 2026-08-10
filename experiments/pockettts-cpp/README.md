@@ -47,6 +47,35 @@ Run it only with a complete model bundle exported for this exact runtime. The
 current sherpa model directory is not compatible and must not be made to look
 compatible by renaming files.
 
+## Reproducible English export
+
+The upstream exporter otherwise downloads mutable `main` artifacts and expects
+a configuration removed by newer Pocket releases. The evaluation instead pins:
+
+- PocketTTS.cpp `export_onnx.py` SHA-256
+  `a395b3427c555ccef260dba924ee1383f7d0890f93576985c772d5585723dc56`;
+- Kyutai source commit
+  `ef69ab86521d4bedcd1fda861d70d5c05e3a939a`, including
+  `pocket_tts/config/b6369a24.yaml` SHA-256
+  `8366d1be65dfbea6b9ff439ac7830ac295ee4d85e71d52555689ded1a6cc94a5`;
+- `Verylicious/pocket-tts-ungated` revision
+  `fa5a0a3a8c5f8abb79ad6706cf5744fc370ee32c`;
+- `tts_b6369a24.safetensors`, 235,738,732 bytes, SHA-256
+  `a4246e239af0f35a1c495b6d180961a6f10b379dc24dd537f64c695c08e4e216`;
+- `tokenizer.model`, 59,339 bytes, SHA-256
+  `d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6`.
+
+Those two model files are CC-BY-4.0 derivatives of Kyutai's Pocket TTS weights
+and remain subject to the upstream prohibited-use statement. Obtain explicit
+acknowledgement before downloading them. Pre-stage the verified files as
+`models/.cache/tts_b6369a24.safetensors` and `models/tokenizer.model`; the
+pinned exporter then sees both files locally and performs no model download.
+Do not run the export if either digest differs.
+
+The isolated export environment uses Python 3.12, the Kyutai commit's frozen
+lock (including PyTorch 2.10.0), ONNX 1.19.1, and ONNX Runtime 1.23.2. The
+exporter's own numerical validation must pass before the C++ harness is run.
+
 ```sh
 target/pockettts-cpp-evaluation/pockettts-cpp-evaluation \
   --models /absolute/path/to/models \
