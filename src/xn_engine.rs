@@ -259,7 +259,7 @@ impl NormalRng {
 
 impl ptts::flow_lm::Rng for NormalRng {
     fn sample(&mut self) -> f32 {
-        use rand::Rng as _;
+        use rand::RngExt as _;
         self.inner.sample(self.distribution)
     }
 }
@@ -670,28 +670,59 @@ where
     output
         .try_reserve_exact(expected)
         .map_err(|_| EngineError::OutputTooLarge)?;
-    let mut resampler =
-        rubato::FftFixedInOut::<f32>::new(input_rate, output_rate, RESAMPLE_CHUNK_FRAMES, 1)
-            .map_err(|_| EngineError::Failed)?;
-    let mut buffer = resampler.output_buffer_allocate(true);
+    let mut resampler = rubato::Fft::<f32>::new(
+        input_rate,
+        output_rate,
+        RESAMPLE_CHUNK_FRAMES,
+        1,
+        rubato::FixedSync::Both,
+    )
+    .map_err(|_| EngineError::Failed)?;
+    let mut buffer = vec![0.0; resampler.output_frames_max()];
     let mut position = 0;
     while position + resampler.input_frames_next() < input.len() {
         check_cancelled(cancelled)?;
-        let (consumed, produced) = resampler
-            .process_into_buffer(&[&input[position..]], &mut buffer, None)
-            .map_err(|_| EngineError::Failed)?;
+        let wanted = resampler.input_frames_next();
+        let (consumed, produced) = resample_chunk(
+            &mut resampler,
+            &input[position..position + wanted],
+            &mut buffer,
+            None,
+        )?;
         position += consumed;
-        output.extend_from_slice(&buffer[0][..produced]);
+        output.extend_from_slice(&buffer[..produced]);
     }
     if position < input.len() {
         check_cancelled(cancelled)?;
-        let (_, produced) = resampler
-            .process_partial_into_buffer(Some(&[&input[position..]]), &mut buffer, None)
-            .map_err(|_| EngineError::Failed)?;
-        output.extend_from_slice(&buffer[0][..produced]);
+        let remaining = &input[position..];
+        let partial = rubato::Indexing {
+            input_offset: 0,
+            output_offset: 0,
+            partial_len: Some(remaining.len()),
+            active_channels_mask: None,
+        };
+        let (_, produced) = resample_chunk(&mut resampler, remaining, &mut buffer, Some(&partial))?;
+        output.extend_from_slice(&buffer[..produced]);
     }
     check_cancelled(cancelled)?;
     Ok(output)
+}
+
+/// Resample one mono chunk; `buffer` holds at least `output_frames_max()` frames.
+fn resample_chunk(
+    resampler: &mut rubato::Fft<f32>,
+    input: &[f32],
+    buffer: &mut [f32],
+    indexing: Option<&rubato::Indexing>,
+) -> Result<(usize, usize), EngineError> {
+    use rubato::audioadapter_buffers::direct::InterleavedSlice;
+    let input = InterleavedSlice::new(input, 1, input.len()).map_err(|_| EngineError::Failed)?;
+    let frames = buffer.len();
+    let mut output =
+        InterleavedSlice::new_mut(buffer, 1, frames).map_err(|_| EngineError::Failed)?;
+    resampler
+        .process_into_buffer(&input, &mut output, indexing)
+        .map_err(|_| EngineError::Failed)
 }
 
 fn load_voice(path: &Path) -> xn::Result<Tensor<<Q80F32 as BackendQ>::T, xn::CpuDevice>> {
@@ -746,6 +777,36 @@ fn ignored_weight(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resample_preserves_duration_and_tone() {
+        let input_rate = 44_100;
+        let output_rate = 24_000;
+        // 2.5 s of a 440 Hz tone; the length deliberately leaves a partial final chunk.
+        let input: Vec<f32> = (0..110_250)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin())
+            .collect();
+        let output = resample(&input, input_rate, output_rate, &|| false).unwrap();
+        let expected = input.len() * output_rate as usize / input_rate as usize;
+        assert!(output.len() >= expected, "{} < {expected}", output.len());
+        assert!(output.len() <= expected + RESAMPLE_CHUNK_FRAMES);
+        // Away from the edges the tone keeps its amplitude (RMS of a 0.5 sine).
+        let middle = &output[output_rate as usize / 2..output_rate as usize * 2];
+        let rms = (middle.iter().map(|x| x * x).sum::<f32>() / middle.len() as f32).sqrt();
+        assert!((rms - 0.5 / 2.0_f32.sqrt()).abs() < 0.01, "rms {rms}");
+        let crossings = middle
+            .windows(2)
+            .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+            .count();
+        assert!(
+            (659..=661).contains(&crossings),
+            "{crossings} rising zero crossings"
+        );
+        assert!(matches!(
+            resample(&input, input_rate, output_rate, &|| true),
+            Err(EngineError::Cancelled)
+        ));
+    }
 
     #[test]
     fn april_text_policy_matches_the_official_defaults() {
