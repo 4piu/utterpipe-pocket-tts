@@ -95,8 +95,8 @@ pub fn read_reference_cancelled(
         file.read_exact(&mut buffer[..wanted])
             .map_err(|_| AudioError::Open)?;
         sample_digest.update(&buffer[..wanted]);
-        for sample in buffer[..wanted].chunks_exact(2) {
-            samples.push(i16::from_le_bytes([sample[0], sample[1]]));
+        for sample in buffer[..wanted].as_chunks::<2>().0 {
+            samples.push(i16::from_le_bytes(*sample));
         }
         remaining -= wanted as u64;
     }
@@ -407,8 +407,10 @@ mod tests {
     fn float_conversion_clips_exactly() {
         let pcm = floats_to_pcm16(&[-2.0, -1.0, 0.0, 1.0, 2.0]).unwrap();
         let values: Vec<_> = pcm
-            .chunks_exact(2)
-            .map(|v| i16::from_le_bytes([v[0], v[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| i16::from_le_bytes(*v))
             .collect();
         assert_eq!(values, [i16::MIN, i16::MIN, 0, i16::MAX, i16::MAX]);
         assert!(floats_to_pcm16(&[f32::NAN]).is_err());
