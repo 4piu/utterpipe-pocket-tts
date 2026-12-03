@@ -408,3 +408,83 @@ fn protocol_management_smoke(
     assert_eq!(provider.control()["result"]["status"], "ready");
     provider.shutdown();
 }
+
+/// Runs one synthesis to completion and returns its PCM digest.
+fn digest_of(engine: &Arc<XnPocketEngine>, text: &'static str, seed: u32) -> [u8; 32] {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+    let worker = Arc::clone(engine);
+    let synthesis = std::thread::spawn(move || {
+        worker.generate(
+            text,
+            GenerationOptions {
+                seed,
+                ..options(32 * 1_024 * 1_024)
+            },
+            Arc::new(AtomicBool::new(false)),
+            sender,
+        )
+    });
+    let mut pcm = Vec::new();
+    while let Some(frame) = receiver.blocking_recv() {
+        pcm.extend_from_slice(&frame);
+    }
+    let summary = synthesis.join().unwrap().unwrap();
+    assert_eq!(summary.pcm_sha256, <[u8; 32]>::from(Sha256::digest(&pcm)));
+    summary.pcm_sha256
+}
+
+/// Concurrent syntheses share one loaded model but never a KV cache.
+///
+/// `Clone` on an `xn` tensor shares storage, so starting every synthesis from
+/// a clone of the voice-primed state let parallel generations write into one
+/// buffer and corrupt each other. Each must match its sequential output.
+#[test]
+#[ignore = "requires --release plus a prepared provider store (data and cache roots) with an installed voice"]
+fn xn_concurrent_generations_match_sequential_ones() {
+    let store = Store::new(
+        fixture("UTTERPIPE_POCKET_XN_DATA"),
+        fixture("UTTERPIPE_POCKET_XN_CACHE"),
+    )
+    .unwrap();
+    let voice = std::env::var("UTTERPIPE_POCKET_XN_VOICE")
+        .unwrap_or_else(|_| "voice-zero-caro-davy".into());
+    let assets = store
+        .acquire_xn_runtime("pocket-tts-english-2026-04-q8", &voice)
+        .unwrap();
+    let engine = engine(&assets.bundle, &assets.voice_state);
+    let jobs: [(&'static str, u32); 4] = [
+        (
+            "The build finished. Two tests failed in the parser module.",
+            42,
+        ),
+        (
+            "Version 0.8.0 shipped on December 2, 2026, with 1,284 changes.",
+            7,
+        ),
+        (
+            "She sells seashells by the seashore. Check, scratch, splash!",
+            42,
+        ),
+        (
+            "The build finished. Two tests failed in the parser module.",
+            7,
+        ),
+    ];
+    let sequential: Vec<_> = jobs
+        .iter()
+        .map(|(text, seed)| digest_of(&engine, text, *seed))
+        .collect();
+    for round in 0..2 {
+        let concurrent: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|(text, seed)| scope.spawn(|| digest_of(&engine, text, *seed)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert_eq!(concurrent, sequential, "concurrent round {round}");
+    }
+}

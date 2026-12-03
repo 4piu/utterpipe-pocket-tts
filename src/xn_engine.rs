@@ -14,8 +14,7 @@ use std::{
 
 use ptts::{
     Tokenizer,
-    flow_lm::StepInput,
-    mimi::MimiDecoderState,
+    flow_lm::{FlowLMState, StepInput},
     tts_model::{MimiEnc, TTSConfig, TTSModel, TTSState},
 };
 use rand::SeedableRng;
@@ -268,7 +267,6 @@ impl ptts::flow_lm::Rng for NormalRng {
 pub struct XnPocketEngine {
     model: Arc<TTSModel<Q80F32>>,
     base_tts_state: TTSState<Q80F32>,
-    base_mimi_state: MimiDecoderState<f32, xn::CpuDevice>,
     behavior: XnModelBehavior,
 }
 
@@ -336,14 +334,10 @@ impl XnPocketEngine {
         model
             .prompt_audio(&mut base_tts_state, &voice)
             .map_err(|_| EngineError::Unavailable)?;
-        let base_mimi_state = model
-            .init_mimi_state(1)
-            .map_err(|_| EngineError::Unavailable)?;
 
         Ok(Self {
             model: Arc::new(model),
             base_tts_state,
-            base_mimi_state,
             behavior,
         })
     }
@@ -417,7 +411,7 @@ impl XnPocketEngine {
         digest: Arc<Mutex<Sha256>>,
     ) -> Result<ChunkSummary, EngineError> {
         check_stop(&cancellation, started, timeout)?;
-        let mut tts_state = self.base_tts_state.clone();
+        let mut tts_state = self.fresh_tts_state()?;
         self.model
             .prompt_text(&mut tts_state, &prepared.tokens)
             .map_err(|_| EngineError::Failed)?;
@@ -427,7 +421,12 @@ impl XnPocketEngine {
         let mut eos_countdown = None;
         let (latent_sender, latent_receiver) = mpsc::sync_channel(PIPELINE_CAPACITY);
         let model = Arc::clone(&self.model);
-        let mut mimi_state = self.base_mimi_state.clone();
+        // A new decoder state per chunk. Cloning one would share its ring
+        // buffers, which decoding writes in place.
+        let mut mimi_state = self
+            .model
+            .init_mimi_state(1)
+            .map_err(|_| EngineError::Failed)?;
         let output_gain = self.behavior.output_gain;
         let decoder_cancel = Arc::clone(&cancellation);
         let decoder = std::thread::spawn(move || -> Result<ChunkSummary, EngineError> {
@@ -501,6 +500,32 @@ impl XnPocketEngine {
             Some(error) => Err(error),
             None => decoded,
         }
+    }
+
+    /// The voice-primed state, deep-copied for one chunk.
+    ///
+    /// `Clone` on an `xn` tensor shares its storage, and generation writes the
+    /// KV cache in place, so syntheses that run at the same time must never
+    /// start from clones of one state. `with_seq_budget` allocates fresh
+    /// buffers and copies the filled prefix in.
+    fn fresh_tts_state(&self) -> Result<TTSState<Q80F32>, EngineError> {
+        let base = &self.base_tts_state.flow_lm_state;
+        let transformer_state = base
+            .transformer_state
+            .with_seq_budget(STATE_SEQUENCE_CAPACITY)
+            .map_err(|_| EngineError::Failed)?;
+        let conditions = base
+            .conditions
+            .as_ref()
+            .map(Tensor::copy)
+            .transpose()
+            .map_err(|_| EngineError::Failed)?;
+        Ok(TTSState {
+            flow_lm_state: FlowLMState {
+                transformer_state,
+                conditions,
+            },
+        })
     }
 
     fn prepare_chunks(&self, text: &str) -> Result<Vec<PreparedChunk>, EngineError> {
