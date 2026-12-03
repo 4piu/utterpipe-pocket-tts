@@ -14,6 +14,7 @@ use std::{
 
 use ptts::{
     Tokenizer,
+    flow_lm::StepInput,
     mimi::MimiDecoderState,
     tts_model::{MimiEnc, TTSConfig, TTSModel, TTSState},
 };
@@ -61,10 +62,10 @@ impl XnVoiceEncoder {
             return Err(EngineError::Unavailable);
         }
         xn::set_num_threads(num_threads as usize);
-        let config: TTSConfig = serde_json::from_reader(BufReader::new(
-            File::open(config_path).map_err(|_| EngineError::Unavailable)?,
-        ))
-        .map_err(|_| EngineError::Unavailable)?;
+        let config: TTSConfig = crate::xn_bundle::parse_config(
+            &std::fs::read(config_path).map_err(|_| EngineError::Unavailable)?,
+        )
+        .ok_or(EngineError::Unavailable)?;
         let sample_rate =
             u32::try_from(config.mimi.sample_rate).map_err(|_| EngineError::Unavailable)?;
         if sample_rate != SAMPLE_RATE
@@ -269,7 +270,6 @@ pub struct XnPocketEngine {
     base_tts_state: TTSState<Q80F32>,
     base_mimi_state: MimiDecoderState<f32, xn::CpuDevice>,
     behavior: XnModelBehavior,
-    ldim: usize,
 }
 
 impl XnPocketEngine {
@@ -300,10 +300,10 @@ impl XnPocketEngine {
         }
 
         xn::set_num_threads(num_threads as usize);
-        let config: TTSConfig = serde_json::from_reader(BufReader::new(
-            File::open(config_path).map_err(|_| EngineError::Unavailable)?,
-        ))
-        .map_err(|_| EngineError::Unavailable)?;
+        let config: TTSConfig = crate::xn_bundle::parse_config(
+            &std::fs::read(config_path).map_err(|_| EngineError::Unavailable)?,
+        )
+        .ok_or(EngineError::Unavailable)?;
         if config.mimi.sample_rate != SAMPLE_RATE as usize {
             return Err(EngineError::Unavailable);
         }
@@ -323,8 +323,9 @@ impl XnPocketEngine {
         let weights = VB::load_gguf_with_key_map(reader, xn::CPU, remap_key)
             .map_err(|_| EngineError::Unavailable)?;
         let root = weights.root();
-        let model = TTSModel::<Q80F32>::load(&root, tokenizer, &config)
-            .map_err(|_| EngineError::Unavailable)?;
+        let model =
+            TTSModel::<Q80F32>::load(&root, tokenizer, &config, &std::collections::HashMap::new())
+                .map_err(|_| EngineError::Unavailable)?;
         root.check_all_used_with_ignore(ignored_weight)
             .map_err(|_| EngineError::Unavailable)?;
 
@@ -336,16 +337,14 @@ impl XnPocketEngine {
             .prompt_audio(&mut base_tts_state, &voice)
             .map_err(|_| EngineError::Unavailable)?;
         let base_mimi_state = model
-            .init_mimi_state(1, 250)
+            .init_mimi_state(1)
             .map_err(|_| EngineError::Unavailable)?;
-        let ldim = config.flow_lm.ldim;
 
         Ok(Self {
             model: Arc::new(model),
             base_tts_state,
             base_mimi_state,
             behavior,
-            ldim,
         })
     }
 
@@ -423,9 +422,8 @@ impl XnPocketEngine {
             .prompt_text(&mut tts_state, &prepared.tokens)
             .map_err(|_| EngineError::Failed)?;
         let mut rng = NormalRng::new(self.behavior.temperature, seed)?;
-        let mut previous = Tensor::from_vec(vec![f32::NAN; self.ldim], (1, 1, self.ldim), &xn::CPU)
-            .and_then(|value| value.to::<<Q80F32 as BackendQ>::T>())
-            .map_err(|_| EngineError::Failed)?;
+        // `None` until the first latent: the first step starts from BOS.
+        let mut previous: Option<Tensor<<Q80F32 as BackendQ>::T, xn::CpuDevice>> = None;
         let mut eos_countdown = None;
         let (latent_sender, latent_receiver) = mpsc::sync_channel(PIPELINE_CAPACITY);
         let model = Arc::clone(&self.model);
@@ -470,10 +468,13 @@ impl XnPocketEngine {
                 generation_error = Some(error);
                 break;
             }
-            let (next, is_eos) = match self
-                .model
-                .generate_step(&mut tts_state, &previous, &mut rng)
-            {
+            let (next, is_eos) = match self.model.generate_step(
+                &mut tts_state,
+                previous
+                    .as_ref()
+                    .map_or(StepInput::Bos { batch: 1 }, StepInput::Latent),
+                &mut rng,
+            ) {
                 Ok(step) => step,
                 Err(_) => {
                     generation_error = Some(EngineError::Failed);
@@ -492,7 +493,7 @@ impl XnPocketEngine {
                 }
                 *countdown -= 1;
             }
-            previous = next;
+            previous = Some(next);
         }
         drop(latent_sender);
         let decoded = decoder.join().map_err(|_| EngineError::Failed)?;
@@ -762,7 +763,13 @@ fn remap_key(name: &str) -> Option<String> {
         )
         .replace("flow_lm.backbone.", "flow_lm.transformer.")
         .replace("flow_lm.flow.", "flow_lm.flow_net.")
-        .replace("mimi.model.", "mimi."),
+        .replace("mimi.model.", "mimi.")
+        // The checkpoint's learned token before the voice prompt is upstream
+        // ptts's `speaker_wavs` prefix sink (see `xn_bundle::parse_config`).
+        .replace(
+            "flow_lm.bos_before_voice",
+            "flow_lm.condition_provider.conditioners.speaker_wavs.sink",
+        ),
     )
 }
 

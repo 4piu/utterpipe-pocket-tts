@@ -9,21 +9,22 @@
     "lut_dim": 1024,
     "flow_dim": 512,
     "flow_depth": 6,
-    "ldim": 32,
-    "insert_bos_before_voice": true
+    "ldim": 32
   },
   "mimi": {
     "channels": 1,
     "sample_rate": 24000,
     "frame_rate": 12.5,
     "dimension": 512,
-    "inner_dimension": 32,
-    "outer_dimension": 512,
     "quantizer_dimension": 32,
     "quantizer_output_dimension": 512,
     "n_filters": 64,
     "n_residual_layers": 1,
-    "ratios": [6, 5, 4],
+    "ratios": [
+      6,
+      5,
+      4
+    ],
     "kernel_size": 7,
     "last_kernel_size": 3,
     "residual_kernel_size": 3,
@@ -36,15 +37,23 @@
     "transformer_context": 250,
     "transformer_max_period": 10000.0,
     "transformer_dim_feedforward": 2048,
-    "downsample_channel_wise": false
+    "downsample_channel_wise": false,
+    "inner_dim": 32
   },
-  "temp": 0.3,
   "lsd_decode_steps": 1,
   "eos_threshold": -4.0,
-  "fuser": { "sum": [], "streaming_sum": [], "prepend": [], "cross": [] },
+  "fuser": {
+    "sum": [],
+    "streaming_sum": [],
+    "prepend": [],
+    "cross": []
+  },
   "conditioners": [],
   "model_id": null,
   "audio_prompt_min_duration": 10.0,
   "audio_prompt_max_duration": 10.0,
-  "cfg_null_audio_empty": false
+  "cfg_null_audio_empty": true,
+  "prefix_sinks": {
+    "speaker_wavs": {}
+  }
 }

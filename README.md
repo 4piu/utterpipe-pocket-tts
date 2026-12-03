@@ -3,7 +3,7 @@
 An offline neural-text-to-speech
 [UtterPipe](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md) provider
 for [Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts). It uses the
-native [XN Pocket TTS runtime](https://github.com/4piu/xn-ptts), supports
+native [XN Pocket TTS runtime](https://github.com/gradium-ai/xn-ptts), supports
 complete WAV and incremental 24 kHz mono PCM16 audio, and keeps one warm engine
 for responsive repeated speech.
 
@@ -151,8 +151,7 @@ The catalog deliberately contains one known-good bootstrap profile:
 
 - official source revision
   `19f95fe2df36e79fbd9f10008595cc4c977a0fcc`;
-- forked XN runtime revision
-  `4dbd8d6832cf4e093d08a1bd4666a08783345e7b`;
+- XN runtime `ptts` 0.8.0 from crates.io;
 - local deterministic Q8 conversion and a provider-pinned acoustic profile;
 - locally verified on macOS arm64, Linux x86_64, and Windows x86_64.
 

@@ -36,8 +36,8 @@ pub const SOURCE_TOKENIZER_PATH: &str = "languages/english_2026-04/tokenizer.mod
 pub const SOURCE_TOKENIZER_BYTES: u64 = 59_339;
 pub const SOURCE_TOKENIZER_SHA256: &str =
     "d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6";
-pub const CONFIG_BYTES: u64 = 1_279;
-pub const CONFIG_SHA256: &str = "10cf232cb3bbefa3862da21fb5d051f8c76fb9abbcfa7f2357f5a19c917ee535";
+pub const CONFIG_BYTES: u64 = 1_282;
+pub const CONFIG_SHA256: &str = "e5593232d293df7a653dc4cb5d3b6e4f5d575ad23f8539102980c181f905fbd8";
 pub const RUNTIME_MODEL_BYTES: u64 = 148_242_752;
 pub const RUNTIME_MODEL_SHA256: &str =
     "a9548b363f990faca0614dc0533d80b11be80ad0b6ac781b6f42a58dd1659ece";

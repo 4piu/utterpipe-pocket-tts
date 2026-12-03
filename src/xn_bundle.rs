@@ -205,12 +205,8 @@ pub fn verify_bundle(
     }
 
     check_cancelled(&cancelled)?;
-    let config: TTSConfig =
-        serde_json::from_slice(&config).map_err(|_| XnBundleError::InvalidManifest)?;
-    if config.mimi.sample_rate != SAMPLE_RATE as usize
-        || !config.temp.is_finite()
-        || (config.temp - manifest.behavior.temperature).abs() > f32::EPSILON
-    {
+    let config = parse_config(&config).ok_or(XnBundleError::InvalidManifest)?;
+    if config.mimi.sample_rate != SAMPLE_RATE as usize {
         return Err(XnBundleError::InvalidManifest);
     }
     if tokenizer_name == TOKENIZER_MODEL_NAME {
@@ -228,6 +224,48 @@ pub fn verify_bundle(
         revision,
         manifest,
     })
+}
+
+/// Parses a model config, accepting the format bundles prepared before ptts
+/// 0.8 carry.
+///
+/// That format came from the `4piu/xn-ptts` fork. Its two additions map onto
+/// upstream ptts 0.8 as follows:
+/// - `flow_lm.insert_bos_before_voice`: a learned token before the voice
+///   prompt, which upstream calls the `speaker_wavs` prefix sink. The weight
+///   is renamed at load time (see `xn_engine::remap_key`). Upstream requires
+///   `cfg_null_audio_empty` with a prefix sink; that flag only affects
+///   classifier-free guidance, which this provider does not use.
+/// - `mimi.inner_dimension`/`outer_dimension`: upstream's `inner_dim`; the
+///   outer width is always `dimension`.
+///
+/// The temperature (`temp`) lives in the bundle manifest and is ignored here.
+pub(crate) fn parse_config(bytes: &[u8]) -> Option<TTSConfig> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let root = value.as_object_mut()?;
+    root.remove("temp");
+    let flow_lm = root.get_mut("flow_lm")?.as_object_mut()?;
+    let bos = match flow_lm.remove("insert_bos_before_voice") {
+        None => false,
+        Some(value) => value.as_bool()?,
+    };
+    if bos {
+        root.insert(
+            "prefix_sinks".into(),
+            serde_json::json!({"speaker_wavs": {}}),
+        );
+        root.insert("cfg_null_audio_empty".into(), true.into());
+    }
+    let mimi = root.get_mut("mimi")?.as_object_mut()?;
+    let inner = mimi.remove("inner_dimension");
+    let outer = mimi.remove("outer_dimension");
+    if let Some(inner) = inner {
+        if outer.is_some_and(|outer| Some(&outer) != mimi.get("dimension")) {
+            return None;
+        }
+        mimi.insert("inner_dim".into(), inner);
+    }
+    serde_json::from_value(value).ok()
 }
 
 fn verified_small_file<F>(
@@ -459,6 +497,47 @@ fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), XnBundleError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fork_era_configs_map_onto_upstream_fields() {
+        let mut legacy: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../assets/pocket-tts-english-2026-04-config.json"
+        ))
+        .unwrap();
+        legacy["temp"] = 0.3.into();
+        legacy["cfg_null_audio_empty"] = false.into();
+        legacy.as_object_mut().unwrap().remove("prefix_sinks");
+        legacy["flow_lm"]["insert_bos_before_voice"] = true.into();
+        let mimi = legacy["mimi"].as_object_mut().unwrap();
+        mimi.remove("inner_dim");
+        mimi.insert("inner_dimension".into(), 32.into());
+        mimi.insert("outer_dimension".into(), 512.into());
+
+        let migrated = parse_config(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let current = parse_config(include_bytes!(
+            "../assets/pocket-tts-english-2026-04-config.json"
+        ))
+        .unwrap();
+        // Same model either way.
+        assert_eq!(
+            serde_json::to_value(&migrated).unwrap(),
+            serde_json::to_value(&current).unwrap()
+        );
+        assert!(current.prefix_sinks.contains_key("speaker_wavs"));
+        assert!(current.cfg_null_audio_empty);
+        assert_eq!(current.mimi.inner_dim, Some(32));
+    }
+
+    #[test]
+    fn an_outer_width_other_than_the_dimension_is_refused() {
+        let mut legacy: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../assets/pocket-tts-english-2026-04-config.json"
+        ))
+        .unwrap();
+        legacy["mimi"]["inner_dimension"] = 32.into();
+        legacy["mimi"]["outer_dimension"] = 256.into();
+        assert!(parse_config(&serde_json::to_vec(&legacy).unwrap()).is_none());
+    }
+
     use super::*;
     use tempfile::TempDir;
 
@@ -468,7 +547,7 @@ mod tests {
 
     fn fixture() -> (TempDir, XnBundleManifest) {
         let temp = tempfile::tempdir().unwrap();
-        let config = serde_json::to_vec(&TTSConfig::v202601(0.3)).unwrap();
+        let config = include_bytes!("../assets/pocket-tts-english-2026-04-config.json").to_vec();
         let model = b"not loaded by structural verification";
         let tokenizer = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"test":0},"unk_token":"test"}}"#;
         fs::write(temp.path().join(CONFIG_NAME), &config).unwrap();

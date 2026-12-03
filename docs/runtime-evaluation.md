@@ -92,7 +92,7 @@ WAV. Each reconstructed eSpeak cache contained 18.46 MB across 515 files.
 | Runtime | Role in evaluation | Three-platform evidence | Deployment concern |
 | --- | --- | --- | --- |
 | Former sherpa-onnx 1.13.4 | Historical CPU baseline | Real incremental synthesis and cancellation passed on Windows, macOS, and Linux | Removed: high resident memory and incompatible model format |
-| `xn-ptts` / XN | **Selected active runtime** | Provider conformance, benchmarks, cancellation, bootstrap, and acoustic gates pass across the three target platforms | Pinned project fork and one known-good Q8 catalog profile |
+| `xn-ptts` / XN | **Selected active runtime** | Provider conformance, benchmarks, cancellation, bootstrap, and acoustic gates pass across the three target platforms | Upstream `ptts` 0.8.0 from crates.io (the project fork was retired in December 2026) and one known-good Q8 catalog profile |
 | `audio.cpp` Pocket implementation | Evaluated, not selected | macOS native build probe completed | Pocket path was offline-only and lacked cooperative cancellation; model packaging differed |
 | `PocketTTS.cpp` | Rejected for this release | Native build and synthesis probes completed | Stock INT8 produced severe word-local artifacts; packaging and model-generation compatibility also needed upstream work |
 
@@ -430,6 +430,42 @@ growth. This cleared the macOS framing, backpressure,
 acknowledgement-ordering, post-ack silence, warm-reuse, and clean-shutdown
 gates; the provider-level table above records the matching Windows and Linux
 completion.
+
+## Upstream ptts 0.8.0 migration (December 2026)
+
+The provider moved from the project fork (`ptts` 0.2.2, `xn` 0.1.21) to
+upstream `ptts` 0.8.0 with `xn` 0.2.15 from crates.io. Upstream covers both fork
+changes: the checkpoint's learned token before the voice prompt loads as the
+`speaker_wavs` prefix sink, and the asymmetric Mimi bottleneck as
+`mimi.inner_dim`. Upstream also fixes the Mimi attention window (one position
+too many; its decoder now matches Python at float rounding) and adds
+`StreamingTransformerState::with_seq_budget`, a deep copy needed for concurrent
+synthesis because cloning an `xn` tensor shares its storage.
+
+Evidence on the Manjaro Linux host (Core i9-12900K), comparing the fork build
+(baseline) with the upstream build, four XN threads:
+
+- The Q8 conversion is byte-identical
+  (`a9548b363f990faca0614dc0533d80b11be80ad0b6ac781b6f42a58dd1659ece`), and the
+  upstream build loads bundles prepared by the fork build.
+- Voice states derived by the two builds differ at about 51–54 dB SNR,
+  consistent with the shared attention-window fix.
+- Outputs match closely in the first frames (33–39 dB SNR) and then diverge, as
+  autoregressive sampling amplifies small numeric differences. Seeded output is
+  replay-identical within the upstream build.
+- `utterpipe-acoustic-gate` over 32 cases (4 Voice-Zero voices; status,
+  numbers, stress and long texts; seeds 7 and 42; two candidate replays) passed
+  with no clipping or high-frequency overlay and duration ratios of 0.95–1.10.
+  Human listening of the selected review pairs found no glitches or artifacts.
+- Warm incremental synthesis (Caro Davy, 4.96 s of audio, ten measurements,
+  two alternating rounds): median RTF 0.229 → 0.155 and first audio 194 →
+  164 ms. Cancellation stays prompt (acknowledgement under 0.2 ms, terminal
+  within 7–16 ms).
+- Resident memory after initialization is unchanged (about 257 MB) but plateaus
+  higher once warm: about 465 MB instead of about 360 MB over 40 measurements.
+  This was accepted for the speed gain.
+
+Windows and macOS synthesis with the upstream build remain to be confirmed.
 
 ## Artifact observations
 

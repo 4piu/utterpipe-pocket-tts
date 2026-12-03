@@ -10,12 +10,8 @@ release SBOM record exact versions and sources.
 The executable incorporates these pinned components but no model weights or
 reference recordings:
 
-- `ptts` 0.2.2 from the project fork of
-  [`LaurentMazare/xn-ptts`](https://github.com/4piu/xn-ptts), revision
-  `4dbd8d6832cf4e093d08a1bd4666a08783345e7b`, MIT OR Apache-2.0. The fork adds
-  learned voice-BOS and asymmetric Mimi bottleneck support required by the
-  evaluated April checkpoint.
-- [`xn`](https://github.com/LaurentMazare/xn) 0.1.21, MIT OR Apache-2.0,
+- [`ptts`](https://github.com/gradium-ai/xn-ptts) 0.8.0, MIT OR Apache-2.0.
+- [`xn`](https://github.com/LaurentMazare/xn) 0.2.15, MIT OR Apache-2.0,
   including its GGML CPU runtime.
 - [`sentencepiece`](https://github.com/danieldk/sentencepiece) 0.13.2,
   MIT OR Apache-2.0, and `sentencepiece-sys` 0.13.2, Apache-2.0.

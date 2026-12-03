@@ -29,15 +29,19 @@ The active engine is the native Rust XN Pocket TTS implementation:
 
 | Component | Pin |
 | --- | --- |
-| `ptts` fork | `4dbd8d6832cf4e093d08a1bd4666a08783345e7b` |
-| `ptts` package version | `0.2.2` |
-| `xn` | `0.1.21` |
+| `ptts` (crates.io) | `0.8.0` |
+| `xn` | `0.2.15` |
 | SentencePiece binding | `0.13.2` |
 | precision | GGUF `q8_0` for selected weight tensors |
 | execution | CPU |
 
-The fork adds learned voice-BOS handling and asymmetric Mimi bottleneck support
-needed by the April 2026 checkpoint. The former sherpa-onnx adapter and its ONNX
+The April 2026 checkpoint's learned token before the voice prompt loads as
+upstream's `speaker_wavs` prefix sink (the checkpoint's `flow_lm.bos_before_voice`
+weight is renamed at load), and its asymmetric Mimi bottleneck uses
+`mimi.inner_dim`. Bundles prepared for the earlier fork-based runtime carry the
+fork's config fields (`insert_bos_before_voice`, `inner_dimension`,
+`outer_dimension`); the provider maps them to these at load, so they keep
+working without being prepared again. The former sherpa-onnx adapter and its ONNX
 catalog are intentionally removed: linking both runtimes also introduced
 duplicate native Protobuf implementations, while the old catalog is not
 compatible with XN.
@@ -77,7 +81,7 @@ result not matching the expected artifact:
 | --- | ---: | --- |
 | `model.gguf` | 148,242,752 | `a9548b363f990faca0614dc0533d80b11be80ad0b6ac781b6f42a58dd1659ece` |
 | `tokenizer.model` | 59,339 | `d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6` |
-| `config.json` | 1,279 | `10cf232cb3bbefa3862da21fb5d051f8c76fb9abbcfa7f2357f5a19c917ee535` |
+| `config.json` | 1,282 | `e5593232d293df7a653dc4cb5d3b6e4f5d575ad23f8539102980c181f905fbd8` |
 
 The conversion is CPU-only, writes private staging files, checks cancellation
 between tensors, verifies the exact output, and publishes nothing until the
