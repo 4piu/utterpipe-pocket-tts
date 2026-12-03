@@ -47,6 +47,8 @@ const WAV_FORMAT: &str = "audio/wav;codec=pcm_s16le";
 const PCM_FORMAT: &str = "audio/pcm;codec=pcm_s16le";
 const CANCELLATION_GRACE: Duration = Duration::from_secs(2);
 const UTTERANCE_SCHEMA_PROFILE: &str = "utterpipe.utterance-options/1";
+mod v2;
+
 static PLAN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -179,6 +181,18 @@ struct HelloParams {
     session: String,
     host: HostIdentity,
     utterance_schema_profiles: Vec<String>,
+    /// Major 2 only (SPEC-V2 §7); a v1 host omits it.
+    #[serde(default)]
+    extensions: Vec<ExtensionOffer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtensionOffer {
+    name: String,
+    versions: Vec<u64>,
+    #[serde(default)]
+    required: bool,
 }
 
 #[derive(Deserialize)]
@@ -295,10 +309,46 @@ struct AssetImportParams {
 /// cancellation grace. Synthesis worker panics become terminal wire errors.
 #[allow(clippy::too_many_lines)]
 pub async fn run_stdio() -> Result<(), ProtocolFailure> {
-    let (input_sender, mut input_receiver) = tokio::sync::mpsc::channel(8);
-    let input_task = tokio::spawn(read_input(tokio::io::stdin(), input_sender));
+    let mut input = tokio::io::stdin();
     let mut output = tokio::io::stdout();
-    let mut session = None;
+    // Hello comes first, in UTP1, in every major. Read it here, before any
+    // worker exists, so a major-2 session can take stdin over.
+    let chosen = loop {
+        let Some(value) = read_frame(&mut input).await? else {
+            return Ok(());
+        };
+        let request = match parse_request(&value) {
+            Ok(request) => request,
+            Err((Some(id), error)) => {
+                write_error(&mut output, &id, &error).await?;
+                continue;
+            }
+            Err((None, _)) => return Err(ProtocolFailure::InvalidControl),
+        };
+        if request.method != "protocol.hello" {
+            write_error(
+                &mut output,
+                &request.id,
+                &WireError::new("invalid_state", "protocol hello must be first"),
+            )
+            .await?;
+            continue;
+        }
+        match hello(&request.params) {
+            Ok((chosen, 2, result)) => {
+                write_result(&mut output, &request.id, result).await?;
+                return v2::run(input, output, chosen).await;
+            }
+            Ok((chosen, _, result)) => {
+                write_result(&mut output, &request.id, result).await?;
+                break chosen;
+            }
+            Err(error) => write_error(&mut output, &request.id, &error).await?,
+        }
+    };
+    let (input_sender, mut input_receiver) = tokio::sync::mpsc::channel(8);
+    let input_task = tokio::spawn(read_input(input, input_sender));
+    let chosen_session = chosen;
     let mut initialized = false;
     let mut runtime: Option<RuntimeState> = None;
     let mut management: Option<ManagementState> = None;
@@ -453,36 +503,14 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                 }
 
                 if request.method == "protocol.hello" {
-                    if session.is_some() {
-                        write_error(
-                            &mut output,
-                            &request.id,
-                            &WireError::new(
-                                "invalid_state",
-                                "protocol hello was already completed",
-                            ),
-                        )
-                        .await?;
-                    } else {
-                        match hello(&request.params) {
-                            Ok((chosen, result)) => {
-                                session = Some(chosen);
-                                write_result(&mut output, &request.id, result).await?;
-                            }
-                            Err(error) => write_error(&mut output, &request.id, &error).await?,
-                        }
-                    }
-                    continue;
-                }
-                let Some(chosen_session) = session else {
                     write_error(
                         &mut output,
                         &request.id,
-                        &WireError::new("invalid_state", "protocol hello must be first"),
+                        &WireError::new("invalid_state", "protocol hello was already completed"),
                     )
                     .await?;
                     continue;
-                };
+                }
                 if request.method == "session.shutdown" {
                     if let Err(error) = require_empty(&request.params) {
                         write_error(&mut output, &request.id, &error).await?;
@@ -574,75 +602,15 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         Err(error) => write_error(&mut output, &request.id, &error).await?,
                     },
                     (Session::Runtime, "synthesis.start") => {
-                        let params: SynthesisParams = match decode(&request.params) {
-                            Ok(params) => params,
-                            Err(error) => {
-                                write_error(&mut output, &request.id, &error).await?;
-                                continue;
-                            }
-                        };
                         let state = runtime.as_ref().ok_or(ProtocolFailure::Worker)?;
-                        let Some(delivery) =
-                            selected_delivery(&state.audio_deliveries, &params.audio_delivery)
-                        else {
-                            write_error(
-                                &mut output,
-                                &request.id,
-                                &WireError::new(
-                                    "unsupported_audio_delivery",
-                                    "requested audio delivery is unavailable in this runtime",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        };
-                        if params.text.is_empty()
-                            || params.text.contains('\0')
-                            || params.text.chars().count() > state.max_text_code_points
-                        {
-                            write_error(
-                                &mut output,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_text",
-                                    "text is empty, contains NUL, or exceeds the negotiated limit",
-                                ),
-                            )
-                            .await?;
-                            continue;
+                        match validate_synthesis(&request.params, state) {
+                            Ok((text, utterance, delivery)) => {
+                                synthesis = Some(start_synthesis(
+                                    request.id, text, &utterance, delivery, state,
+                                ));
+                            }
+                            Err(error) => write_error(&mut output, &request.id, &error).await?,
                         }
-                        let utterance: UtteranceOptions =
-                            match serde_json::from_value(Value::Object(params.utterance_options)) {
-                                Ok(options) => options,
-                                Err(_) => {
-                                    write_error(
-                                        &mut output,
-                                        &request.id,
-                                        &WireError::new(
-                                            "invalid_utterance_options",
-                                            "utterance options are invalid",
-                                        ),
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                            };
-                        if let Err(error) = utterance.validate_for_model(&state.model_id) {
-                            write_error(
-                                &mut output,
-                                &request.id,
-                                &WireError::new("invalid_utterance_options", error.to_string()),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        synthesis = Some(start_synthesis(
-                            request.id,
-                            params.text,
-                            &utterance,
-                            delivery,
-                            state,
-                        ));
                     }
                     (Session::Runtime, "synthesis.cancel") => {
                         match decode_cancel(&request.params) {
@@ -653,98 +621,19 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             Err(error) => write_error(&mut output, &request.id, &error).await?,
                         }
                     }
-                    (Session::Management, method) => {
+                    (Session::Management, _) => {
                         let state = management.as_ref().ok_or(ProtocolFailure::Worker)?;
-                        match method {
-                            "provider.validate" => {
-                                if let Err(error) = require_empty(&request.params) {
-                                    write_error(&mut output, &request.id, &error).await?;
-                                } else {
-                                    write_result(
-                                        &mut output,
-                                        &request.id,
-                                        validation_result(state),
-                                    )
-                                    .await?;
-                                }
+                        match management_request(
+                            &request,
+                            state,
+                            &mut prepare_plan,
+                            &mut remove_plan,
+                        ) {
+                            Ok(ManagementReply::Done(result)) => {
+                                write_result(&mut output, &request.id, result).await?;
                             }
-                            "catalog.items" => match catalog_items(&request.params, state) {
-                                Ok(result) => {
-                                    write_result(&mut output, &request.id, result).await?
-                                }
-                                Err(error) => write_error(&mut output, &request.id, &error).await?,
-                            },
-                            "prepare.plan" => match make_prepare_plan(&request.params, state) {
-                                Ok((plan, result)) => {
-                                    prepare_plan = Some(plan);
-                                    write_result(&mut output, &request.id, result).await?;
-                                }
-                                Err(error) => write_error(&mut output, &request.id, &error).await?,
-                            },
-                            "prepare.apply" => match start_prepare_apply(
-                                &request.params,
-                                state,
-                                prepare_plan.as_ref(),
-                            ) {
-                                Ok(active) => {
-                                    mutation = Some(ActiveManagement {
-                                        id: request.id,
-                                        ..active
-                                    })
-                                }
-                                Err(error) => write_error(&mut output, &request.id, &error).await?,
-                            },
-                            "remove.plan" => match make_remove_plan(&request.params, state) {
-                                Ok((plan, result)) => {
-                                    remove_plan = Some(plan);
-                                    write_result(&mut output, &request.id, result).await?;
-                                }
-                                Err(error) => write_error(&mut output, &request.id, &error).await?,
-                            },
-                            "remove.apply" => match start_remove_apply(
-                                &request.params,
-                                state,
-                                remove_plan.as_ref(),
-                            ) {
-                                Ok(active) => {
-                                    mutation = Some(ActiveManagement {
-                                        id: request.id,
-                                        ..active
-                                    })
-                                }
-                                Err(error) => write_error(&mut output, &request.id, &error).await?,
-                            },
-                            "asset.import" => match start_asset_import(&request.params, state) {
-                                Ok(active) => {
-                                    mutation = Some(ActiveManagement {
-                                        id: request.id,
-                                        ..active
-                                    })
-                                }
-                                Err(error) => write_error(&mut output, &request.id, &error).await?,
-                            },
-                            _ if is_runtime_method(method) => {
-                                write_error(
-                                    &mut output,
-                                    &request.id,
-                                    &WireError::new(
-                                        "wrong_session",
-                                        "runtime method is unavailable in a management session",
-                                    ),
-                                )
-                                .await?
-                            }
-                            _ => {
-                                write_error(
-                                    &mut output,
-                                    &request.id,
-                                    &WireError::new(
-                                        "method_not_supported",
-                                        "unknown protocol method",
-                                    ),
-                                )
-                                .await?
-                            }
+                            Ok(ManagementReply::Started(active)) => mutation = Some(active),
+                            Err(error) => write_error(&mut output, &request.id, &error).await?,
                         }
                     }
                     (Session::Runtime, method) if is_management_method(method) => {
@@ -803,6 +692,93 @@ async fn next_event(
         }
     } else {
         LoopEvent::Input(input.recv().await)
+    }
+}
+
+/// `synthesis.start` checks in v1 order: params, delivery, text, then
+/// utterance options.
+fn validate_synthesis(
+    params: &Value,
+    state: &RuntimeState,
+) -> Result<(String, UtteranceOptions, Delivery), WireError> {
+    let params: SynthesisParams = decode(params)?;
+    let delivery =
+        selected_delivery(&state.audio_deliveries, &params.audio_delivery).ok_or_else(|| {
+            WireError::new(
+                "unsupported_audio_delivery",
+                "requested audio delivery is unavailable in this runtime",
+            )
+        })?;
+    if params.text.is_empty()
+        || params.text.contains('\0')
+        || params.text.chars().count() > state.max_text_code_points
+    {
+        return Err(WireError::new(
+            "invalid_text",
+            "text is empty, contains NUL, or exceeds the negotiated limit",
+        ));
+    }
+    let utterance: UtteranceOptions =
+        serde_json::from_value(Value::Object(params.utterance_options)).map_err(|_| {
+            WireError::new("invalid_utterance_options", "utterance options are invalid")
+        })?;
+    utterance
+        .validate_for_model(&state.model_id)
+        .map_err(|error| WireError::new("invalid_utterance_options", error.to_string()))?;
+    Ok((params.text, utterance, delivery))
+}
+
+enum ManagementReply {
+    Done(Value),
+    /// A mutation now running; its response follows when the task ends.
+    Started(ActiveManagement),
+}
+
+/// One management-session request, other than hello, initialize, and
+/// shutdown, with no mutation active.
+fn management_request(
+    request: &Request,
+    state: &ManagementState,
+    prepare_plan: &mut Option<PreparePlan>,
+    remove_plan: &mut Option<RemovePlan>,
+) -> Result<ManagementReply, WireError> {
+    let started = |active: ActiveManagement| {
+        ManagementReply::Started(ActiveManagement {
+            id: request.id.clone(),
+            ..active
+        })
+    };
+    match request.method.as_str() {
+        "provider.validate" => {
+            require_empty(&request.params)?;
+            Ok(ManagementReply::Done(validation_result(state)))
+        }
+        "catalog.items" => catalog_items(&request.params, state).map(ManagementReply::Done),
+        "prepare.plan" => {
+            let (plan, result) = make_prepare_plan(&request.params, state)?;
+            *prepare_plan = Some(plan);
+            Ok(ManagementReply::Done(result))
+        }
+        "prepare.apply" => {
+            start_prepare_apply(&request.params, state, prepare_plan.as_ref()).map(started)
+        }
+        "remove.plan" => {
+            let (plan, result) = make_remove_plan(&request.params, state)?;
+            *remove_plan = Some(plan);
+            Ok(ManagementReply::Done(result))
+        }
+        "remove.apply" => {
+            start_remove_apply(&request.params, state, remove_plan.as_ref()).map(started)
+        }
+        "asset.import" => start_asset_import(&request.params, state).map(started),
+        method if is_runtime_method(method) => Err(WireError::new(
+            "wrong_session",
+            "runtime method is unavailable in a management session",
+        )),
+        _ => Err(WireError::new(
+            "method_not_supported",
+            "unknown protocol method",
+        )),
     }
 }
 
@@ -1180,20 +1156,27 @@ fn selected_delivery(available: &[AudioDelivery], requested: &AudioDelivery) -> 
     }
 }
 
-fn hello(value: &Value) -> Result<(Session, Value), WireError> {
+/// The hello result and the chosen major: the first offered one this provider
+/// implements (v1 §19).
+fn hello(value: &Value) -> Result<(Session, u64, Value), WireError> {
     let params: HelloParams = decode(value)?;
-    if params.protocol != "utterpipe.tts"
-        || !params.versions.contains(&1)
-        || params
-            .versions
-            .iter()
-            .any(|version| *version > MAX_SAFE_INTEGER)
-    {
+    let major = params
+        .versions
+        .iter()
+        .copied()
+        .find(|version| matches!(version, 1 | 2));
+    let Some(major) = major.filter(|_| {
+        params.protocol == "utterpipe.tts"
+            && params
+                .versions
+                .iter()
+                .all(|version| *version <= MAX_SAFE_INTEGER)
+    }) else {
         return Err(WireError::new(
             "unsupported_protocol",
-            "UtterPipe protocol major 1 was not offered",
+            "UtterPipe protocol major 1 or 2 was not offered",
         ));
-    }
+    };
     if params.expected_provider != PROVIDER_SLUG {
         return Err(WireError::new(
             "provider_mismatch",
@@ -1222,28 +1205,29 @@ fn hello(value: &Value) -> Result<(Session, Value), WireError> {
         "management" => Session::Management,
         _ => return Err(WireError::new("invalid_message", "session type is invalid")),
     };
-    Ok((
-        session,
-        json!({
-            "protocol": "utterpipe.tts", "version": 1, "framing":"UTP1",
-            "provider": {"slug": PROVIDER_SLUG, "name": PROVIDER_NAME, "vendor": PROVIDER_VENDOR, "version": PROVIDER_VERSION},
-            "capabilities": ["synthesis", "synthesis.cancel", "catalog", "prepare", "remove", "asset.import"],
-            "audio_deliveries": [
-                {"mode":"complete", "format":WAV_FORMAT},
-                {"mode":"incremental", "format":PCM_FORMAT}
-            ],
-            "utterance_schema_profile":UTTERANCE_SCHEMA_PROFILE,
-            "provider_options_schema":provider_options_schema(),
-            "management_options_schema":management_options_schema(),
-            "catalogs":[
-                {"id":"models", "name":"Models", "description":"Pocket TTS model artifacts usable by this provider.", "item_kind":"model", "patchable_provider_options":["model"], "patchable_utterance_options":[]},
-                {"id":"voices", "name":"Voices", "description":"Imported consented reference voices usable by Pocket TTS.", "item_kind":"voice", "patchable_provider_options":["voice"], "patchable_utterance_options":[]}
-            ],
-            "import_kinds":[
-                {"id":"voice", "name":"Voice reference", "media_types":["audio/wav"], "max_source_bytes":MAX_RIFF_REFERENCE_BYTES, "patchable_provider_options":["voice"], "patchable_utterance_options":[]}
-            ]
-        }),
-    ))
+    let mut result = json!({
+        "protocol": "utterpipe.tts", "version": 1, "framing":"UTP1",
+        "provider": {"slug": PROVIDER_SLUG, "name": PROVIDER_NAME, "vendor": PROVIDER_VENDOR, "version": PROVIDER_VERSION},
+        "capabilities": ["synthesis", "synthesis.cancel", "catalog", "prepare", "remove", "asset.import"],
+        "audio_deliveries": [
+            {"mode":"complete", "format":WAV_FORMAT},
+            {"mode":"incremental", "format":PCM_FORMAT}
+        ],
+        "utterance_schema_profile":UTTERANCE_SCHEMA_PROFILE,
+        "provider_options_schema":provider_options_schema(),
+        "management_options_schema":management_options_schema(),
+        "catalogs":[
+            {"id":"models", "name":"Models", "description":"Pocket TTS model artifacts usable by this provider.", "item_kind":"model", "patchable_provider_options":["model"], "patchable_utterance_options":[]},
+            {"id":"voices", "name":"Voices", "description":"Imported consented reference voices usable by Pocket TTS.", "item_kind":"voice", "patchable_provider_options":["voice"], "patchable_utterance_options":[]}
+        ],
+        "import_kinds":[
+            {"id":"voice", "name":"Voice reference", "media_types":["audio/wav"], "max_source_bytes":MAX_RIFF_REFERENCE_BYTES, "patchable_provider_options":["voice"], "patchable_utterance_options":[]}
+        ]
+    });
+    if major == 2 {
+        v2::hello_v2(&params.extensions, &mut result)?;
+    }
+    Ok((session, major, result))
 }
 
 fn validation_result(state: &ManagementState) -> Value {

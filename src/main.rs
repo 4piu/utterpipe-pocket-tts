@@ -182,7 +182,7 @@ async fn run() -> Result<(), String> {
             println!("slug: {PROVIDER_SLUG}");
             println!("vendor: {PROVIDER_VENDOR}");
             println!("version: {PROVIDER_VERSION}");
-            println!("protocol: utterpipe.tts v1");
+            println!("protocol: utterpipe.tts v1, v2 (draft)");
             println!("delivery: complete PCM16 WAV, incremental PCM16");
             println!("engine: XN 0.1.21 (native Rust, Q8)");
             Ok(())

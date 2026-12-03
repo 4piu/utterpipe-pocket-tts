@@ -195,8 +195,9 @@ adds the canonical 44-byte header. Incremental delivery emits
 `synthesis.audio_begin`, one or more bounded audio frames, then the request
 terminal response.
 
-One initialized process owns one warm model and prepared voice state. Requests
-are sequential per UtterPipe session. Text is bounded by host limits and the
+One initialized process owns one warm model and prepared voice state. Under
+protocol major 1, requests are sequential per UtterPipe session; major 2 runs
+several at once (§10). Text is bounded by host limits and the
 provider's tokenizer/runtime checks. Long text is split at sentence boundaries;
 chunk seeds derive deterministically from the request seed and chunk index.
 Output byte count, frame count, and SHA-256 are tracked through generation.
@@ -276,7 +277,49 @@ resource busy, cancellation, timeout, and generic unavailable/internal errors.
 Credentials, source URLs containing user information, provider stderr, model
 tensors, and synthesis text are not placed in public diagnostics.
 
-## 10. Release and verification
+## 10. Protocol major 2 (draft)
+
+The provider also implements the draft
+[UtterPipe v2](https://github.com/4piu/utterpipe/blob/main/docs/SPEC-V2.md). It
+selects the first major in the host's `versions` that it implements, so a host
+offering `[2, 1]` gets major 2 and one offering `[1]` gets the session described
+above. The hello exchange stays in UTP1; everything after a major-2 hello result
+uses UTP2.
+
+- **Extensions:** none are implemented. Offers are answered with an empty
+  `extensions` list; a `required` offer fails hello with
+  `unsupported_extension`.
+- **Slots:** hello advertises `max_slots` `{"synthesis":4,"management":1}`.
+  Runtime initialization grants the smaller of the host's request and 4
+  synthesis slots. Management grants 1: as in major 1, any management request
+  made while a mutation runs gets `busy`. Requesting another class is
+  `invalid_message`.
+- **Concurrency:** syntheses run on threads sharing the one loaded model. Each
+  sentence chunk starts from a deep copy of the voice-primed state, so
+  concurrent output is identical to sequential output for the same text and
+  seed. Every synthesis uses the configured `num_threads`, so N slots can keep
+  up to N × `num_threads` cores busy. Each active synthesis also holds its own
+  KV cache and decoder state: on Linux, peak resident memory measured 377 MB
+  with one synthesis at a time, 482 MB with two and 753 MB with four. A request beyond the grant gets `busy`; a request holds
+  its slot until its terminal response, including while audio waits for credit.
+- **Audio:** complete delivery opens its stream (24,000 Hz mono WAV with
+  `byte_length`) once the whole result is ready. Incremental delivery opens its
+  stream (PCM, no size) at the first generated frame and sends audio as credit
+  allows; when generation ends after every byte was sent, the stream closes with
+  an empty `END` frame. The result is `{"audio":{"stream":N}}`. Generation is not
+  paced by credit: audio waiting for credit is held in memory, within the
+  negotiated `max_audio_bytes`.
+- **Cancellation and limits:** cancel stops generation and ends an open stream
+  with `ABORT` before the cancel response; the request then ends with
+  `cancelled`. A deadline ends the request with `timeout` the same way. An engine
+  that ignores cancellation past the grace period is fatal, as in major 1.
+  Shutdown cancels every active request before answering.
+
+`utterpipe-conformance --major 2` checks this against an installed model:
+concurrent syntheses, `busy`, cancellation order, and shutdown, in both delivery
+modes.
+
+## 11. Release and verification
 
 Supported release targets are:
 
@@ -298,7 +341,7 @@ conformance, benchmark resource evidence, and retained acoustic review. Model
 preparation must reproduce the exact Q8 hash on every supported target before a
 release can claim cross-platform bootstrap support.
 
-## 11. Deferred work
+## 12. Deferred work
 
 Deferred candidates include additional fully compatible model/language
 profiles, GPU backends where cross-platform packaging and measured benefit
