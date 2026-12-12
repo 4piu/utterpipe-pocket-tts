@@ -31,7 +31,11 @@ use crate::{
         utterance_options_schema_for_model,
     },
     engine::{EngineError, GenerationOptions, GenerationSummary, SAMPLE_RATE},
-    store::{Store, StoreError, XnRuntimeAssets},
+    store::{Store, StoreError, VoiceProvenance, XnRuntimeAssets},
+    voice::{
+        CURATED_VOICES, CuratedVoice, ExpectedDownload, curated_download_url, curated_voice_by_id,
+        download_voice,
+    },
     xn_bundle::APRIL_MODEL_ID,
     xn_engine::XnPocketEngine,
     xn_prepare::{DOWNLOAD_BYTES, INSTALLED_BYTES, PrepareError, catalog_manifest, prepare_bundle},
@@ -131,6 +135,8 @@ struct PreparePlan {
     voice_id: Option<String>,
     allow_network: bool,
     status: String,
+    /// The selected voice is a curated one not yet installed: download it.
+    fetch_voice: Option<&'static CuratedVoice>,
 }
 
 #[derive(Clone)]
@@ -1323,9 +1329,62 @@ fn model_catalog_items(scope: &str, state: &ManagementState) -> Vec<Value> {
 }
 
 fn voice_catalog_items(scope: &str, state: &ManagementState) -> Result<Vec<Value>, WireError> {
-    if scope == "available" {
-        return Ok(Vec::new());
-    }
+    let installed = installed_voice_items(state)?;
+    // The pinned curated voices not installed yet, which prepare downloads
+    // once one is selected.
+    let available = CURATED_VOICES
+        .iter()
+        .filter(|voice| !installed.iter().any(|item| item["id"] == voice.id))
+        .map(|voice| {
+            json!({
+                "id":voice.id,
+                "name":voice.name,
+                "status":"available",
+                "languages":["en"],
+                "description":format!("Curated Pocket TTS reference voice ({}).", voice.collection),
+                "download_bytes":voice.bytes,
+                "license":{
+                    "id":voice.license_id,
+                    "url":voice.license_url,
+                    "requires_acceptance":curated_requires_acceptance(voice)
+                },
+                "provider_options_patch":{"voice":voice.id},
+                "utterance_options_patch":{},
+                "artifacts":[format!("voice:{}", voice.id)]
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(match scope {
+        "installed" => installed,
+        "available" => available,
+        _ => installed.into_iter().chain(available).collect(),
+    })
+}
+
+/// CC0 asks nothing; attribution and non-commercial terms are accepted.
+fn curated_requires_acceptance(voice: &CuratedVoice) -> bool {
+    voice.license_id != crate::voice::CURATED_LICENSE_ID
+}
+
+/// The curated voice `voice_id` names, when it isn't installed yet.
+fn curated_to_fetch(store: &Store, voice_id: Option<&str>) -> Option<&'static CuratedVoice> {
+    let voice = curated_voice_by_id(voice_id?)?;
+    let installed = store
+        .voice_catalog()
+        .is_ok_and(|voices| voices.iter().any(|item| item["id"] == voice.id));
+    (!installed).then_some(voice)
+}
+
+fn curated_license(voice: &CuratedVoice) -> Value {
+    json!({
+        "id":voice.license_id,
+        "name":voice.license_name,
+        "url":voice.license_url,
+        "requires_acceptance":curated_requires_acceptance(voice)
+    })
+}
+
+fn installed_voice_items(state: &ManagementState) -> Result<Vec<Value>, WireError> {
     state
         .store
         .voice_catalog()
@@ -1391,6 +1450,7 @@ fn make_prepare_plan(
         .ok_or_else(|| WireError::new("invalid_provider_options", "no model is selected"))?;
     let voice_id = state.provider_options.voice.clone();
     let status = xn_prepare_status(&state.store, voice_id.as_deref());
+    let fetch_voice = curated_to_fetch(&state.store, voice_id.as_deref());
     let id = format!("prepare-{}", PLAN_COUNTER.fetch_add(1, Ordering::Relaxed));
     let (summary, actions) = match status.as_str() {
         "ready" => (
@@ -1403,6 +1463,10 @@ fn make_prepare_plan(
                 "kind":"prepare",
                 "artifact":format!("voice:{}", voice_id.as_deref().unwrap_or_default())
             })],
+        ),
+        "voice-missing" if fetch_voice.is_some() => (
+            "Download the selected curated voice and prepare it",
+            Vec::new(),
         ),
         "voice-missing" => (
             "Import the selected reference voice before provider preparation",
@@ -1419,11 +1483,32 @@ fn make_prepare_plan(
             })],
         ),
     };
-    let licenses = if matches!(status.as_str(), "model-missing" | "model-incomplete") {
-        catalog_manifest().licenses
-    } else {
-        Vec::new()
-    };
+    let mut actions = actions;
+    let mut licenses: Vec<Value> =
+        if matches!(status.as_str(), "model-missing" | "model-incomplete") {
+            catalog_manifest()
+                .licenses
+                .iter()
+                .map(|license| serde_json::to_value(license).unwrap_or(Value::Null))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    if let Some(voice) = fetch_voice {
+        actions.push(json!({
+            "kind":"download",
+            "artifact":format!("voice:{}", voice.id),
+            "source":curated_download_url(voice).as_str(),
+            "download_bytes":voice.bytes,
+            "sha256":voice.sha256
+        }));
+        if !licenses
+            .iter()
+            .any(|license| license["id"] == voice.license_id)
+        {
+            licenses.push(curated_license(voice));
+        }
+    }
     Ok((
         PreparePlan {
             id: id.clone(),
@@ -1431,6 +1516,7 @@ fn make_prepare_plan(
             voice_id,
             allow_network: params.allow_network,
             status,
+            fetch_voice,
         },
         json!({
             "plan_id": id, "summary": summary, "actions": actions, "licenses": licenses
@@ -1467,18 +1553,33 @@ fn start_prepare_apply(
             task,
         });
     }
-    if plan.status == "voice-missing" {
+    if plan.status == "voice-missing" && plan.fetch_voice.is_none() {
         return Err(WireError::new(
             "resource_missing",
             "the selected reference voice is not installed",
         ));
     }
+    let accepted: HashSet<_> = params
+        .accepted_licenses
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if let Some(voice) = plan.fetch_voice
+        && curated_requires_acceptance(voice)
+        && !accepted.contains(voice.license_id)
+    {
+        return Err(WireError::new(
+            "license_required",
+            "the curated voice's license must be accepted",
+        ));
+    }
+    if plan.fetch_voice.is_some() && !plan.allow_network {
+        return Err(WireError::new(
+            "network_error",
+            "prepare plan did not authorize network access",
+        ));
+    }
     if matches!(plan.status.as_str(), "model-missing" | "model-incomplete") {
-        let accepted: HashSet<_> = params
-            .accepted_licenses
-            .iter()
-            .map(String::as_str)
-            .collect();
         if !catalog_manifest()
             .licenses
             .iter()
@@ -1497,7 +1598,7 @@ fn start_prepare_apply(
         }
     }
     let store = state.store.clone();
-    let mutation = store.begin_mutation().map_err(store_error)?;
+    let mutation = std::sync::Arc::new(store.begin_mutation().map_err(store_error)?);
     if xn_prepare_status(&store, plan.voice_id.as_deref()) != plan.status {
         return Err(WireError::new(
             "plan_stale",
@@ -1506,11 +1607,57 @@ fn start_prepare_apply(
     }
     let status = plan.status.clone();
     let voice_id = plan.voice_id.clone();
+    let fetch_voice = plan.fetch_voice;
     let threads = state.provider_options.xn_num_threads();
     let licenses = params.accepted_licenses;
     let task_cancel = cancellation.clone();
     let task = tokio::spawn(async move {
         let mut installed = Vec::new();
+        // A curated voice comes first, verified against its pinned size and
+        // hash, so the model's installation can prepare it too.
+        if let Some(voice) = fetch_voice {
+            let staged = download_voice(
+                curated_download_url(voice),
+                store.cache_dir(),
+                Some(ExpectedDownload {
+                    bytes: voice.bytes,
+                    sha256: voice.sha256,
+                }),
+                task_cancel.clone(),
+                |_| {},
+            )
+            .await
+            .map_err(|error| WireError::new("network_error", error.to_string()))?;
+            let import_store = store.clone();
+            let import_cancel = task_cancel.clone();
+            let provenance = VoiceProvenance {
+                kind: "curated".to_owned(),
+                name: voice.name.to_owned(),
+                source_url: curated_download_url(voice).to_string(),
+                repository: voice.repository.to_owned(),
+                revision: voice.revision.to_owned(),
+                path: voice.path.to_owned(),
+                license_id: voice.license_id.to_owned(),
+                license_url: voice.license_url.to_owned(),
+                attribution: voice.attribution.to_owned(),
+            };
+            let guard = mutation.clone();
+            tokio::task::spawn_blocking(move || {
+                let path = staged.path().to_owned();
+                import_store.import_curated_voice_locked(
+                    &path,
+                    voice.id,
+                    true,
+                    30.0,
+                    &guard,
+                    provenance,
+                    || import_cancel.is_cancelled(),
+                )
+            })
+            .await
+            .map_err(|_| WireError::new("internal", "voice import worker failed"))?
+            .map_err(store_error)?;
+        }
         if matches!(status.as_str(), "model-missing" | "model-incomplete") {
             let bundle = prepare_bundle(store.cache_dir(), None, task_cancel.clone())
                 .await

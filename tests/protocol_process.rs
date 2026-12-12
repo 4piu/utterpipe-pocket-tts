@@ -289,7 +289,21 @@ fn management_catalog_import_plan_and_remove_are_wire_compatible() {
         "catalog.items",
         json!({"catalog_id":"voices", "scope":"available", "refresh":false, "limit":100}),
     );
-    assert_eq!(provider.response()["result"]["items"], json!([]));
+    // The pinned curated voices not installed yet: prepare downloads the
+    // selected one. CC0 asks nothing; attribution and non-commercial terms
+    // need accepting.
+    let available = provider.response()["result"]["items"].clone();
+    let available = available.as_array().unwrap();
+    assert_eq!(available.len(), 16);
+    for item in available {
+        assert_eq!(item["status"], "available");
+        assert_eq!(item["provider_options_patch"], json!({"voice": item["id"]}));
+        assert!(item["download_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            item["license"]["requires_acceptance"],
+            item["license"]["id"] != "cc0-1.0"
+        );
+    }
 
     provider.request(
         "remove-plan",
@@ -409,6 +423,59 @@ fn contended_prepare_can_be_retried_and_detects_a_stale_plan() {
     let repair = provider.response();
     assert_eq!(repair["result"]["licenses"].as_array().unwrap().len(), 2);
     assert_eq!(repair["result"]["actions"][0]["kind"], "download");
+    provider.shutdown();
+}
+
+/// Selecting a curated voice that isn't installed makes prepare download
+/// it, pinned to its size and hash, once its license is accepted.
+#[test]
+fn prepare_downloads_a_selected_curated_voice_once_its_license_is_accepted() {
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("management");
+    provider.request(
+        "init",
+        "session.initialize",
+        json!({
+            "data_dir": temp.path().join("data").to_string_lossy(),
+            "cache_dir": temp.path().join("cache").to_string_lossy(),
+            "provider_options": {"model": APRIL_MODEL_ID, "voice": "expresso-ex01-default"}
+        }),
+    );
+    assert_eq!(provider.response()["result"]["ready"], true);
+    provider.request(
+        "plan",
+        "prepare.plan",
+        json!({"refresh": false, "allow_network": true}),
+    );
+    let plan = provider.response()["result"].clone();
+    let voice = plan["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["artifact"] == "voice:expresso-ex01-default")
+        .unwrap()
+        .clone();
+    assert_eq!(voice["kind"], "download");
+    assert_eq!(voice["download_bytes"], 960_044);
+    assert_eq!(voice["sha256"].as_str().unwrap().len(), 64);
+    assert!(
+        plan["licenses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|license| license["id"] == "cc-by-nc-4.0")
+    );
+    // Accepting the model's disclosures doesn't cover the voice's terms.
+    provider.request(
+        "apply",
+        "prepare.apply",
+        json!({
+            "plan_id": plan["plan_id"], "accepted_licenses": LICENSE_IDS,
+            "operation_id": "voice-unaccepted"
+        }),
+    );
+    assert_eq!(provider.response()["error"]["code"], "license_required");
     provider.shutdown();
 }
 

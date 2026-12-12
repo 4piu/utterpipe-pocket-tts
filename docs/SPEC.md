@@ -180,6 +180,13 @@ byte count, SHA-256, license, and attribution. Listing is offline. Multi-select
 download validates all selected files before importing any, while each final
 voice publication remains atomic.
 
+Selecting a curated voice that is not installed (`provider_options.voice`)
+makes `prepare.plan` add its download (source, byte count, SHA-256) and
+license; `prepare.apply` downloads, verifies and imports it with its
+provenance, then prepares its voice state, before or along with the model.
+CC0 voices need no acceptance; CC BY 4.0 and CC BY-NC 4.0 voices must be
+accepted.
+
 Language comes from the model. A reference voice influences identity, accent,
 and style but cannot make the English checkpoint synthesize another language.
 
@@ -261,7 +268,8 @@ and immutable versions make interrupted cleanup recoverable.
 The provider implements the UtterPipe v1 management surface for:
 
 - validation and actionable incomplete-state reporting;
-- model and voice catalogs;
+- model and voice catalogs: the voices catalog lists installed voices and,
+  as `available`, the pinned curated voices not installed yet;
 - plan/apply preparation with explicit disclosure acceptance;
 - local voice import with explicit consent;
 - exact artifact removal.
