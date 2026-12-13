@@ -271,7 +271,8 @@ impl Store {
     ///
     /// Returns a stable missing, integrity, schema, I/O, or lease error.
     pub fn acquire_xn_model(&self, model_id: &str) -> Result<XnModelAssets, StoreError> {
-        self.validate_schema_required()?;
+        // A store nothing was ever installed in has no schema file yet.
+        self.validate_schema_if_present()?;
         if model_id != APRIL_MODEL_ID {
             return Err(StoreError::ModelMissing);
         }
@@ -1232,6 +1233,15 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let store = Store::new(temp.path().join("data"), temp.path().join("cache")).unwrap();
         (temp, store)
+    }
+
+    #[test]
+    fn an_empty_store_says_the_model_is_not_installed() {
+        let (_temp, store) = test_store();
+        assert!(matches!(
+            store.acquire_xn_model(APRIL_MODEL_ID),
+            Err(StoreError::ModelMissing)
+        ));
     }
 
     fn reference_with_extra_chunk(path: &Path, value: i16) {
