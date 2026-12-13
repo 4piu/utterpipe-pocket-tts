@@ -79,7 +79,7 @@ pub enum PrepareError {
     AuthenticationRequired,
     #[error("the pinned Pocket TTS source download failed")]
     Network,
-    #[error("the pinned Pocket TTS source failed integrity validation")]
+    #[error("the downloaded Pocket TTS model doesn't match its expected checksum")]
     Integrity,
     #[error("model preparation was cancelled")]
     Cancelled,

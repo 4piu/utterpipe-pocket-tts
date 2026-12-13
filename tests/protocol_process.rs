@@ -164,7 +164,7 @@ fn direct_cli_uses_the_platform_data_root_when_no_override_is_supplied() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("provider operational schema is unsupported"));
+    assert!(stderr.contains("data folder was written by an incompatible version"));
     assert!(!stderr.contains(temp.path().to_string_lossy().as_ref()));
 }
 

@@ -64,19 +64,19 @@ pub struct VoiceProvenance {
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("provider storage paths are invalid")]
+    #[error("Pocket TTS's data folders are invalid")]
     InvalidPaths,
-    #[error("provider storage is unavailable")]
+    #[error("Pocket TTS can't read or write its data folder")]
     Io,
-    #[error("provider operational schema is unsupported")]
+    #[error("Pocket TTS's data folder was written by an incompatible version")]
     Schema,
     #[error("selected model is not installed")]
     ModelMissing,
     #[error("selected voice is not installed")]
     VoiceMissing,
-    #[error("installed asset failed integrity validation")]
+    #[error("an installed model or voice failed its check; install it again")]
     Integrity,
-    #[error("another provider process is mutating or using this asset")]
+    #[error("another Pocket TTS process is using or changing this model or voice; try again")]
     ResourceBusy,
     #[error("voice ID is invalid")]
     InvalidVoiceId,

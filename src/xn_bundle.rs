@@ -144,7 +144,7 @@ pub enum XnBundleError {
     InvalidPath,
     #[error("XN model bundle manifest is invalid or unsupported")]
     InvalidManifest,
-    #[error("XN model bundle file failed integrity validation")]
+    #[error("a model file failed its check; prepare the model again")]
     Integrity,
     #[error("XN model bundle validation was cancelled")]
     Cancelled,
